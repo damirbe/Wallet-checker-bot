@@ -26,6 +26,20 @@ BTC_APIS = [
     "https://blockstream.info/api/address/",
     "https://mempool.space/api/address/",
 ]
+BTC_BATCH_URL = "https://blockchain.info/balance?active="
+BTC_BLOCKCYPHER_URL = "https://api.blockcypher.com/v1/btc/main/addrs/"
+BTC_EXTRA_APIS = ["https://mempool.emzy.de/api/address/"]
+BTC_BATCH_SIZE = 25
+BTC_SUBBATCH_SIZE = 10
+BTC_BLOCKCYPHER_SIZE = 5
+BTC_PRIMARY_INTERVAL = 0.35
+BTC_FALLBACK_INTERVAL = 0.15
+BTC_FALLBACK_CONCURRENCY = 3
+BTC_REQUEST_TIMEOUT = 10.0
+BTC_CONNECT_TIMEOUT = 4.0
+BTC_PROVIDER_COOLDOWN = 30.0
+BTC_MAX_RETRY_WAIT = 12.0
+
 ETH_APIS = [
     "https://ethereum-rpc.publicnode.com",
     "https://cloudflare-eth.com",
@@ -579,6 +593,46 @@ def abi_string(value: str | None) -> str:
     except ValueError:
         pass
     return ""
+
+
+class _BTCRequestError(APIError):
+    def __init__(self, message: str, kind: str = "transient"):
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass
+class _BTCRun:
+    deadline: float
+    interval: float = BTC_PRIMARY_INTERVAL
+    errors: dict[int, str] = field(default_factory=dict)
+    closed: bool = False
+
+
+def _btc_integer(value) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValueError("Invalid Bitcoin balance")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value):
+        return int(value)
+    raise ValueError("Invalid Bitcoin balance")
+
+
+def _btc_retry_after(response: httpx.Response) -> float:
+    value = response.headers.get("Retry-After")
+    if not value:
+        return 0.0
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+    if math.isnan(seconds):
+        return 0.0
+    return max(0.0, seconds)
 
 
 class BalanceChecker:
@@ -1223,34 +1277,422 @@ class BalanceChecker:
         ))
         return r
 
-    async def btc_batch(self, batch: list[tuple[int, str]], results: list[Result | None], fallback: asyncio.Queue[tuple[int, str]]):
-        addrs = [addr for _, addr in batch]
+    def _btc_init(self):
+        if not hasattr(self, "_btc_next"):
+            self._btc_next: dict[str, float] = {}
+            self._btc_down: dict[str, float] = {}
+            self._btc_blocked: dict[str, float] = {}
+            self._btc_fail: dict[str, int] = {}
+            self._btc_locks: dict[str, asyncio.Lock] = {}
+
+    def _btc_available(self, host: str, probe: bool = False) -> bool:
+        self._btc_init()
+        now = time.monotonic()
+        if self._btc_blocked.get(host, 0.0) > now:
+            return False
+        return probe or self._btc_down.get(host, 0.0) <= now
+
+    async def _btc_sleep(self, seconds: float, deadline: float):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or seconds >= remaining:
+            raise _BTCRequestError("API javob berish vaqti tugadi", "deadline")
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+
+    async def _btc_fetch(self, url: str, run: _BTCRun, deadline: float, *,
+                         attempts: int = 3, probe: bool = False):
+        self._btc_init()
+        host = urlparse(url).hostname or ""
+        scale = max(0.0, self.retry_base)
+        primary = host == "blockchain.info"
+        last = _BTCRequestError("API xatosi")
+        timeouts = 0
+
+        for attempt in range(attempts):
+            if run.closed or time.monotonic() >= deadline:
+                raise _BTCRequestError("API javob berish vaqti tugadi", "deadline")
+            if not self._btc_available(host, probe=probe):
+                if attempt == 0:
+                    raise _BTCRequestError("API vaqtincha javob bermayapti", "skipped")
+                break
+
+            response = None
+            retryable = True
+            kind = "transient"
+            used_client = None
+            requested_wait = 0.0
+
+            async def execute():
+                nonlocal used_client
+                lock = self._btc_locks.setdefault(host, asyncio.Lock())
+                async with lock:
+                    while True:
+                        wait = self._btc_next.get(host, 0.0) - time.monotonic()
+                        if wait <= 0:
+                            break
+                        await self._btc_sleep(wait, deadline)
+                    if not self._btc_available(host, probe=probe):
+                        raise _BTCRequestError("API vaqtincha javob bermayapti", "skipped")
+                    if primary:
+                        interval = run.interval
+                    elif host == "api.blockcypher.com":
+                        interval = 1.0
+                    else:
+                        interval = BTC_FALLBACK_INTERVAL
+                    self._btc_next[host] = time.monotonic() + interval * scale
+                async with self.sem:
+                    self.refresh_connections()
+                    used_client = self.client
+                    return await used_client.request(
+                        "GET", url,
+                        timeout=httpx.Timeout(
+                            BTC_REQUEST_TIMEOUT,
+                            connect=min(BTC_CONNECT_TIMEOUT, BTC_REQUEST_TIMEOUT),
+                            write=min(5.0, BTC_REQUEST_TIMEOUT),
+                            pool=min(4.0, BTC_REQUEST_TIMEOUT),
+                        ),
+                    )
+
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _BTCRequestError("API javob berish vaqti tugadi", "deadline")
+                response = await bounded(
+                    execute(), min(BTC_REQUEST_TIMEOUT, remaining),
+                    f"BTC API {host}", resume_abort=True,
+                )
+                status = response.status_code
+                if host == "api.blockcypher.com" and status == 429:
+                    # BlockCypher may return successful entries alongside a 429.
+                    try:
+                        partial = response.json()
+                    except ValueError:
+                        partial = None
+                    if isinstance(partial, list) and any(
+                        isinstance(x, dict) and "address" in x and "final_balance" in x
+                        for x in partial
+                    ):
+                        cooldown = max(BTC_PROVIDER_COOLDOWN, _btc_retry_after(response) * scale)
+                        self._btc_blocked[host] = time.monotonic() + cooldown
+                        return partial
+
+                if status >= 400:
+                    retryable = status in (408, 425, 429) or status >= 500
+                    kind = "rate" if status == 429 else ("transient" if retryable else "permanent")
+                    last = _BTCRequestError(f"HTTP {status}", kind)
+                    if status == 429 or status == 503:
+                        requested_wait = _btc_retry_after(response)
+                else:
+                    data = response.json()
+                    if isinstance(data, dict) and (data.get("error") or data.get("Error")):
+                        err = str(data.get("error") or data.get("Error")).lower()
+                        retryable = any(x in err for x in ("rate", "limit", "timeout", "busy", "429"))
+                        kind = "rate" if ("rate" in err or "limit" in err or "429" in err) else "transient"
+                        last = _BTCRequestError("API xatosi", kind if retryable else "permanent")
+                    else:
+                        self._btc_fail[host] = 0
+                        self._btc_down.pop(host, None)
+                        return data
+            except _BTCRequestError as exc:
+                if exc.kind in ("deadline", "skipped"):
+                    raise
+                last = exc
+                kind = exc.kind
+            except ResumedError:
+                self.refresh_connections()
+                last = _BTCRequestError("API ulanishi yangilandi", "transient")
+                kind = last.kind
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                timeouts += 1
+                kind = "connect" if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)) else "timeout"
+                last = _BTCRequestError("API javob berish vaqti tugadi", kind)
+                if isinstance(exc, httpx.PoolTimeout) and used_client is not None:
+                    self.refresh_connections(force=True, expected_client=used_client)
+            except httpx.HTTPError as exc:
+                kind = "connect" if isinstance(exc, httpx.ConnectError) else "transient"
+                last = _BTCRequestError("API bilan aloqa xatosi", kind)
+            except ValueError:
+                last = _BTCRequestError("API noto'g'ri javob qaytardi", "invalid")
+                kind = last.kind
+
+            log.warning(
+                "BTC API xatosi: %s (urinish %d/%d, %s)",
+                host, attempt + 1, attempts, str(last),
+            )
+            if requested_wait > 0:
+                wait = requested_wait * scale
+                self._btc_blocked[host] = max(self._btc_blocked.get(host, 0.0), time.monotonic() + wait)
+
+            # After two timeouts, try smaller batches or another provider.
+            if not retryable or attempt + 1 >= attempts:
+                break
+            if timeouts >= 2:
+                break
+            if requested_wait > BTC_MAX_RETRY_WAIT:
+                break
+
+            delay = min(8.0, (2.0 if kind == "rate" else 1.0) * (2 ** attempt))
+            delay += random.uniform(0, 0.25)
+            delay = max(delay, requested_wait) * scale
+            if delay >= deadline - time.monotonic():
+                break
+            await asyncio.sleep(delay)
+
+        if last.kind != "permanent":
+            failures = self._btc_fail.get(host, 0) + 1
+            self._btc_fail[host] = failures
+            threshold = 1 if last.kind in ("rate", "connect") else 2
+            if failures >= threshold:
+                self._btc_down[host] = time.monotonic() + BTC_PROVIDER_COOLDOWN
+        raise last
+
+    def _btc_store(self, run: _BTCRun, results: list[Result | None], i: int,
+                   addr: str, sats: int, pending: int | None = None):
+        if run.closed:
+            return
+        r = Result(addr, "BTC", checked=True)
+        r.add("Bitcoin", "BTC", sats, 8, native=True, price_id="bitcoin")
+        if pending is not None:
+            r.unconfirmed = Decimal(f"{pending}e-8")
+        price = self.prices.get("bitcoin")
+        if price is not None:
+            for a in r.assets:
+                a.usd = a.amount * price
+        results[i] = r
+        run.errors.pop(i, None)
+
+    async def _btc_primary(self, batch: list[tuple[int, str]], results: list[Result | None],
+                           run: _BTCRun, deadline: float, *, attempts: int = 3,
+                           probe: bool = False) -> _BTCRequestError | None:
+        pending = [(i, addr) for i, addr in batch if results[i] is None]
+        if not pending:
+            return None
+        error = None
         try:
-            url = "https://blockchain.info/balance?active=" + "|".join(addrs)
-            data = await bounded(self.get(url, attempts=2), 25.0, f"BTC batch ({len(batch)} ta)", exclude_suspend=True)
+            url = BTC_BATCH_URL + "|".join(dict.fromkeys(addr for _, addr in pending))
+            data = await self._btc_fetch(url, run, deadline, attempts=attempts, probe=probe)
             if not isinstance(data, dict):
-                raise APIError("Batch API noto'g'ri javob qaytardi")
-            btc_price = self.prices.get("bitcoin")
-            for i, addr in batch:
-                info = data.get(addr)
-                if not isinstance(info, dict) or "final_balance" not in info:
-                    fallback.put_nowait((i, addr))
-                    continue
-                sats = int(info["final_balance"])
-                r = Result(addr, "BTC", checked=True)
-                r.add("Bitcoin", "BTC", sats, 8, native=True, price_id="bitcoin")
-                if btc_price is not None:
-                    for a in r.assets:
-                        a.usd = a.amount * btc_price
-                results[i] = r
+                raise _BTCRequestError("Batch API noto'g'ri javob qaytardi", "invalid")
+            normalized = {address_key(k): v for k, v in data.items() if isinstance(k, str)}
+            for i, addr in pending:
+                info = data.get(addr, normalized.get(address_key(addr)))
+                try:
+                    if not isinstance(info, dict) or "final_balance" not in info:
+                        raise ValueError("Missing balance")
+                    self._btc_store(run, results, i, addr, _btc_integer(info["final_balance"]))
+                except (ValueError, TypeError, OverflowError):
+                    run.errors[i] = "API noto'g'ri javob qaytardi"
+        except _BTCRequestError as exc:
+            error = exc
         except Exception as exc:
-            log.warning("BTC batch xatolik, bittama-bitta tekshirishga o'tildi: %s", type(exc).__name__)
-            for item in batch:
+            log.warning("BTC batch xatolik: %s", type(exc).__name__)
+            error = _BTCRequestError("API noto'g'ri javob qaytardi", "invalid")
+        if error is not None:
+            for i, _ in pending:
+                if results[i] is None and (error.kind != "skipped" or i not in run.errors):
+                    run.errors[i] = str(error)
+            if error.kind != "skipped":
+                log.warning("BTC batch (%d ta) to'liq tekshirilmadi: %s", len(pending), str(error))
+        return error
+
+    async def _btc_blockcypher(self, items: list[tuple[int, str]], results: list[Result | None],
+                               run: _BTCRun, deadline: float):
+        for k in range(0, len(items), BTC_BLOCKCYPHER_SIZE):
+            if run.closed or time.monotonic() >= deadline:
+                return
+            chunk = [(i, a) for i, a in items[k:k + BTC_BLOCKCYPHER_SIZE] if results[i] is None]
+            if not chunk:
+                continue
+            if not self._btc_available("api.blockcypher.com"):
+                return
+            try:
+                unique = list(dict.fromkeys(a for _, a in chunk))
+                url = BTC_BLOCKCYPHER_URL + ";".join(unique) + "/balance"
+                data = await self._btc_fetch(url, run, deadline, attempts=2)
+                if isinstance(data, dict):
+                    data = [data]
+                if not isinstance(data, list):
+                    raise _BTCRequestError("API noto'g'ri javob qaytardi", "invalid")
+                found = {}
+                for info in data:
+                    if isinstance(info, dict) and isinstance(info.get("address"), str):
+                        found[address_key(info["address"])] = info
+                for i, addr in chunk:
+                    info = found.get(address_key(addr))
+                    try:
+                        if not isinstance(info, dict) or "final_balance" not in info:
+                            continue
+                        sats = _btc_integer(info["final_balance"])
+                        pending = _btc_integer(info.get("unconfirmed_balance", 0))
+                        self._btc_store(run, results, i, addr, sats, pending)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+            except _BTCRequestError as exc:
+                for i, _ in chunk:
+                    if results[i] is None and exc.kind != "skipped":
+                        run.errors[i] = str(exc)
+                if exc.kind in ("deadline", "rate", "connect", "skipped"):
+                    return
+            except Exception as exc:
+                log.warning("BTC zaxira API xatosi: %s", type(exc).__name__)
+
+    async def _btc_individual(self, items: list[tuple[int, str]], results: list[Result | None],
+                              run: _BTCRun, bases: list[str], deadline: float):
+        iterator = iter(items)
+
+        async def worker():
+            for i, addr in iterator:
+                if run.closed or time.monotonic() >= deadline:
+                    return
+                if results[i] is not None:
+                    continue
+                for base in bases:
+                    host = urlparse(base).hostname or ""
+                    if not self._btc_available(host):
+                        continue
+                    try:
+                        data = await self._btc_fetch(base + addr, run, deadline, attempts=2)
+                        if not isinstance(data, dict) or not isinstance(data.get("address"), str):
+                            raise _BTCRequestError("API noto'g'ri javob qaytardi", "invalid")
+                        if address_key(data["address"]) != address_key(addr):
+                            raise _BTCRequestError("API boshqa manzil qaytardi", "invalid")
+                        chain, mempool = data["chain_stats"], data["mempool_stats"]
+                        confirmed = _btc_integer(chain["funded_txo_sum"]) - _btc_integer(chain["spent_txo_sum"])
+                        pending = _btc_integer(mempool["funded_txo_sum"]) - _btc_integer(mempool["spent_txo_sum"])
+                        self._btc_store(run, results, i, addr, confirmed + pending, pending)
+                        break
+                    except _BTCRequestError as exc:
+                        if exc.kind != "skipped":
+                            run.errors[i] = str(exc)
+                        if exc.kind == "deadline":
+                            return
+                    except Exception:
+                        run.errors[i] = "API noto'g'ri javob qaytardi"
+
+        count = min(BTC_FALLBACK_CONCURRENCY, len(items))
+        if count:
+            await gather_bounded(*(worker() for _ in range(count)))
+
+    async def btc_batch(self, batch: list[tuple[int, str]], results: list[Result | None], fallback: asyncio.Queue[tuple[int, str]]):
+        # Preserve the existing method interface for callers of btc_batch.
+        deadline = time.monotonic() + 60.0
+        run = _BTCRun(deadline=deadline)
+        await self._btc_primary(batch, results, run, deadline)
+        for item in batch:
+            if results[item[0]] is None:
                 fallback.put_nowait(item)
+
+    async def _check_btc_many(self, items: list[tuple[int, str]], results: list[Result | None],
+                              total_addresses: int, started: float, has_other: bool):
+        # Stay within the deployed bot's overall file-check time limit.
+        bot_limit = max(180.0, min(900.0, total_addresses * 0.5))
+        budget = bot_limit - 15.0
+        if has_other:
+            budget *= 0.7
+        deadline = started + budget
+        size = BTC_BATCH_SIZE if len(items) <= 5000 else max(BTC_BATCH_SIZE, 50)
+        batches = [items[k:k + size] for k in range(0, len(items), size)]
+        interval = BTC_PRIMARY_INTERVAL
+        if len(batches) > 1:
+            interval = min(interval, max(0.1, budget * 0.35 / len(batches)))
+        run = _BTCRun(deadline=deadline, interval=interval)
+        self._btc_init()
+
+        def missing():
+            return [(i, addr) for i, addr in items if results[i] is None]
+
+        async def process():
+            now = time.monotonic()
+            available = max(0.0, deadline - now)
+            primary_deadline = now + available * 0.70
+            recovery_deadline = now + available * 0.82
+
+            for batch in batches:
+                if time.monotonic() >= primary_deadline:
+                    break
+                await self._btc_primary(batch, results, run, primary_deadline)
+
+            pending = missing()
+            if not pending:
+                return
+
+            # Give the primary service a short pause, then retry only unresolved
+            # addresses in smaller batches.
+            try:
+                pause = 2.0 * max(0.0, self.retry_base)
+                blocked = self._btc_blocked.get("blockchain.info", 0.0) - time.monotonic()
+                if blocked <= BTC_MAX_RETRY_WAIT:
+                    await self._btc_sleep(max(pause, blocked, 0.0), recovery_deadline)
+                    probe = True
+                    for k in range(0, len(pending), BTC_SUBBATCH_SIZE):
+                        if time.monotonic() >= recovery_deadline:
+                            break
+                        chunk = pending[k:k + BTC_SUBBATCH_SIZE]
+                        error = await self._btc_primary(
+                            chunk, results, run, recovery_deadline, attempts=2, probe=probe,
+                        )
+                        probe = False
+                        if error is not None:
+                            if error.kind == "timeout" and len(chunk) > 5:
+                                # Split a timed-out sub-batch once more.
+                                half = (len(chunk) + 1) // 2
+                                stop = False
+                                for part in (chunk[:half], chunk[half:]):
+                                    part_error = await self._btc_primary(
+                                        part, results, run, recovery_deadline,
+                                        attempts=1, probe=True,
+                                    )
+                                    if part_error is not None:
+                                        stop = True
+                                        break
+                                if stop:
+                                    break
+                            elif error.kind != "permanent":
+                                break
+                # If Retry-After is longer, proceed directly to alternative APIs.
+            except _BTCRequestError:
+                pass
+
+            pending = missing()
+            if not pending:
+                return
+
+            # Reserve a portion of the remaining time for each alternative.
+            now = time.monotonic()
+            remaining = max(0.0, deadline - now)
+            await self._btc_individual(
+                pending, results, run, list(BTC_APIS), now + remaining * 0.70,
+            )
+            pending = missing()
+            if pending and time.monotonic() < deadline:
+                now = time.monotonic()
+                remaining = max(0.0, deadline - now)
+                await self._btc_blockcypher(pending, results, run, now + remaining * 0.55)
+            pending = missing()
+            if pending and time.monotonic() < deadline:
+                await self._btc_individual(pending, results, run, list(BTC_EXTRA_APIS), deadline)
+
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await bounded(process(), remaining, "BTC tekshiruvi", exclude_suspend=True)
+        except TimeoutError:
+            log.warning("BTC tekshiruvining umumiy vaqti tugadi.")
+        except Exception as exc:
+            log.warning("BTC tekshiruvida kutilmagan xatolik: %s", type(exc).__name__)
+        finally:
+            run.closed = True
+
+        for i, addr in missing():
+            results[i] = Result(
+                addr, "BTC",
+                errors={"Bitcoin": run.errors.get(i, "API javob berish vaqti tugadi")},
+            )
 
     async def check_many(self, addresses: list[str]) -> list[Result]:
         if not addresses:
             return []
+        started = time.monotonic()
         results: list[Result | None] = [None] * len(addresses)
         holder = partial_results_var.get()
         if holder is not None:
@@ -1269,13 +1711,10 @@ class BalanceChecker:
                 queue.put_nowait((i, address))
 
         if btc_items:
-            batch_size = 50
-            batches = [btc_items[k:k + batch_size] for k in range(0, len(btc_items), batch_size)]
-            bsem = asyncio.Semaphore(2)
-            async def run_batch(b):
-                async with bsem:
-                    await self.btc_batch(b, results, queue)
-            await gather_bounded(*(run_batch(b) for b in batches))
+            await self._check_btc_many(
+                btc_items, results, len(addresses), started,
+                has_other=len(btc_items) < len(addresses),
+            )
 
         async def worker():
             while not queue.empty():
